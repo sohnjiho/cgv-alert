@@ -1,0 +1,37 @@
+# GitHub Actions용 — PC를 켜 두지 않아도 5~10분마다 자동 확인
+# 저장소의 .github/workflows/cgv-alert.yml 위치에 넣으세요.
+# Settings → Secrets and variables → Actions 에 TELEGRAM_TOKEN, TELEGRAM_CHAT_ID 등록
+name: cgv-alert
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"   # 5분마다 (GitHub 사정상 실제로는 5~15분 간격)
+  workflow_dispatch:         # Actions 탭에서 수동 실행(테스트용)
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: state.json
+          key: cgv-state-${{ github.run_id }}
+          restore-keys: cgv-state-
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 테스트 알림 (수동 실행할 때만)
+        if: github.event_name == 'workflow_dispatch'
+        run: python cgv_alert.py --test
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+      - name: CGV 확인
+        run: python cgv_alert.py --once
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
