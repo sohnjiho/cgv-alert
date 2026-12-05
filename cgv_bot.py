@@ -21,7 +21,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 REPO_RAW = "https://raw.githubusercontent.com/sohnjiho/cgv-alert/main/"
 UPDATE_FILES = ["cgv_bot.py", "seats.json"]
 RESTART_CODE = 3
@@ -62,7 +62,8 @@ HELP = (
     "알림이 오는 때\n"
     "① 날짜가 열렸을 때 ② 인원 이상 남은 회차가 열렸을 때 ③ 매진됐던 회차에 취소표가 생겼을 때\n\n"
     "※ 남은 좌석 수만 알려줘요. 붙어 있는 자리인지는 배치도에서 확인하세요. 예매는 직접!\n"
-    "※ 글로 등록도 돼요: /add 광교 12/24 어벤져스 SCREENX 2명 오후"
+    "※ 날짜·시간대는 여러 개 골라도 돼요. 그중 하나라도 열리면 알려 드려요.\n"
+    "※ 글로 등록도 돼요: /add 광교 12/24,12/25 어벤져스 SCREENX 2명 오후,저녁"
 )
 
 CFG = {}
@@ -232,8 +233,17 @@ def kind_of(x):
     return f'{x.get("movkndDsplNm") or ""} {x.get("scnsNm") or ""}'.upper()
 
 
+def get_ranges(w):
+    return w.get("ranges") or [[w.get("from", "0000"), w.get("to", "3000")]]
+
+
+def range_name(a, b):
+    return next((n for n, x, y in TIME_BTNS if (x, y) == (a, b)), f"{a[:2]}~{b[:2]}시")
+
+
 def showtimes(w):
     out = []
+    ranges = get_ranges(w)
     for x in schedule(w["site_no"], w["date"]):
         name = x.get("movNm") or x.get("prodNm") or ""
         kind = kind_of(x)
@@ -245,7 +255,7 @@ def showtimes(w):
                 continue
         elif w["hall"] and w["hall"] not in kind:
             continue
-        if not (w["from"] <= start < w["to"]):
+        if not any(a <= start < b for a, b in ranges):
             continue
         out.append({"key": f'{x.get("scnsNo")}-{x.get("scnSseq")}',
                     "start": f"{start[:2]}:{start[2:]}", "hall": x.get("scnsNm") or "",
@@ -265,7 +275,7 @@ def seat_tip(site_nm, hall):
 
 # ───────── 감시 목록 ─────────
 def label(w):
-    t = next((n for n, a, b in TIME_BTNS if (a, b) == (w["from"], w["to"])), f'{w["from"][:2]}~{w["to"][:2]}시')
+    t = "+".join(range_name(a, b) for a, b in get_ranges(w))
     hall = next((n for n, v in HALL_BTNS if v == w["hall"]), w["hall"])
     return f'{w["site_nm"]} {w["date"][4:6]}/{w["date"][6:]} {w["movie"]} {hall} {w["people"]}명 {t}'
 
@@ -274,9 +284,9 @@ def fmt(shows):
     return "\n".join(f'• {s["start"]} {s["hall"]}  남은 {s["free"]}/{s["total"]}석' for s in shows)
 
 
-def new_watch(site_no, site_nm, date, movie, hall="", people=1, frm="0000", to="3000"):
+def new_watch(site_no, site_nm, date, movie, hall="", people=1, ranges=None):
     return {"id": uuid.uuid4().hex[:6], "site_no": site_no, "site_nm": site_nm, "date": date,
-            "movie": movie, "hall": hall, "people": people, "from": frm, "to": to,
+            "movie": movie, "hall": hall, "people": people, "ranges": ranges or [["0000", "3000"]],
             "date_open": False, "seats": {}}
 
 
@@ -391,19 +401,38 @@ def ack_updates():
 
 
 # ───────── 버튼 등록 마법사 ─────────
-def date_buttons(site_no):
-    try:
-        opened = set(open_dates(site_no))
-    except Exception:
-        opened = set()
+def date_buttons(s):
+    if "opened" not in s:
+        try:
+            s["opened"] = open_dates(s["site_no"])
+        except Exception:
+            s["opened"] = []
     today = datetime.now()
     btns = []
     for i in range(28):
         d = today + timedelta(days=i)
         ymd = d.strftime("%Y%m%d")
-        mark = "✅" if ymd in opened else ""
+        mark = ("✔️" if ymd in s["dates"] else "") + ("✅" if ymd in s["opened"] else "")
         btns.append((f"{mark}{d.month}/{d.day}({WEEK[d.weekday()]})", f"d:{ymd}"))
-    return ikb(chunk(btns, 4))
+    rows = chunk(btns, 4)
+    n = len(s["dates"])
+    rows.append([(f"다음 ▶ ({n}일 선택됨)" if n else "날짜를 눌러 고르세요 (여러 개 가능)", "dn")])
+    return ikb(rows)
+
+
+def date_text(s):
+    picked = ", ".join(f"{int(d[4:6])}/{int(d[6:])}" for d in sorted(s["dates"])) or "없음"
+    return (f"🏢 {s['site_nm']}\n📅 날짜를 고르세요. 여러 개 골라도 돼요.\n"
+            f"(✅ 이미 예매 열림 · ✔️ 선택함 · 다시 누르면 취소)\n선택: {picked}")
+
+
+def time_buttons(s):
+    rows = []
+    for row in (TIME_BTNS[:3], TIME_BTNS[3:]):
+        rows.append([(("✔️" if [a, b] in s["ranges"] else "") + n, f"r:{a}-{b}") for n, a, b in row])
+    n = len(s["ranges"])
+    rows.append([(f"다음 ▶ ({n}개 선택됨)" if n else "시간대를 눌러 고르세요 (여러 개 가능)", "rn")])
+    return ikb(rows)
 
 
 def wizard_start():
@@ -419,9 +448,10 @@ def wizard_start():
 
 def wizard_site_chosen(site_no, site_nm, msg_id=None):
     s = SESSIONS["w"]
-    s.update(step="date", site_no=site_no, site_nm=site_nm)
-    text = f"🏢 {site_nm}\n📅 날짜를 고르세요. (✅ = 이미 예매 열린 날짜)"
-    (edit(msg_id, text, date_buttons(site_no)) if msg_id else send(text, date_buttons(site_no)))
+    s.update(step="date", site_no=site_no, site_nm=site_nm, dates=[], ranges=[])
+    s.pop("opened", None)
+    mk = date_buttons(s)
+    (edit(msg_id, date_text(s), mk) if msg_id else send(date_text(s), mk))
 
 
 def wizard_text(text):
@@ -454,7 +484,8 @@ def ask_movie(msg_id):
     s["movies"] = names[:12]
     rows = chunk([(n[:20], f"m:{i}") for i, n in enumerate(s["movies"])], 2)
     rows.append([("✏️ 직접 입력 (아직 없는 영화)", "m:x")])
-    edit(msg_id, f"🏢 {s['site_nm']} · 📅 {s['date'][4:6]}/{s['date'][6:]}\n🎬 영화를 고르세요.", ikb(rows))
+    days = ", ".join(f"{int(d[4:6])}/{int(d[6:])}" for d in sorted(s["dates"]))
+    edit(msg_id, f"🏢 {s['site_nm']} · 📅 {days}\n🎬 영화를 고르세요.", ikb(rows))
     s["step"] = "movie"
     s["msg"] = msg_id
 
@@ -481,7 +512,12 @@ def wizard_callback(data, msg_id):
         edit(msg_id, "이 버튼은 만료됐어요. ➕ 알림 추가를 다시 눌러 주세요.")
         return
     if data.startswith("d:"):
-        s["date"] = data[2:]
+        d = data[2:]
+        s["dates"].remove(d) if d in s["dates"] else s["dates"].append(d)
+        edit(msg_id, date_text(s), date_buttons(s))
+    elif data == "dn":
+        if not s.get("dates"):
+            return
         ask_movie(msg_id)
     elif data == "m:x":
         s["step"] = "movie_text"
@@ -497,20 +533,32 @@ def wizard_callback(data, msg_id):
     elif data.startswith("p:"):
         s["people"] = int(data[2:])
         s["step"] = "time"
-        edit(msg_id, f"👥 {s['people']}명\n🕐 시간대를 고르세요.",
-             ikb([[(n, f"r:{a}-{b}") for n, a, b in TIME_BTNS[:3]], [(n, f"r:{a}-{b}") for n, a, b in TIME_BTNS[3:]]]))
+        edit(msg_id, f"👥 {s['people']}명\n🕐 시간대를 고르세요. 여러 개 골라도 돼요. (✔️ 선택함)", time_buttons(s))
     elif data.startswith("r:"):
-        s["from"], s["to"] = data[2:].split("-")
-        w = new_watch(s["site_no"], s["site_nm"], s["date"], s["movie"], s["hall"], s["people"], s["from"], s["to"])
-        s["pending"] = w
-        edit(msg_id, f"이대로 등록할까요?\n\n{label(w)}", ikb([[("✅ 등록", "ok"), ("❌ 취소", "no")]]))
+        r = data[2:].split("-")
+        if r == ["0000", "3000"]:
+            s["ranges"] = [] if r in s["ranges"] else [r]
+        else:
+            s["ranges"] = [x for x in s["ranges"] if x != ["0000", "3000"]]
+            s["ranges"].remove(r) if r in s["ranges"] else s["ranges"].append(r)
+        s["ranges"].sort()
+        edit(msg_id, f"👥 {s['people']}명\n🕐 시간대를 고르세요. 여러 개 골라도 돼요. (✔️ 선택함)", time_buttons(s))
+    elif data == "rn":
+        if not s.get("ranges"):
+            return
+        s["pending"] = [new_watch(s["site_no"], s["site_nm"], d, s["movie"], s["hall"], s["people"], s["ranges"])
+                        for d in sorted(s["dates"])]
+        edit(msg_id, "이대로 등록할까요?\n\n" + "\n".join(label(w) for w in s["pending"]),
+             ikb([[("✅ 등록", "ok"), ("❌ 취소", "no")]]))
     elif data == "ok" and s.get("pending"):
         ws = load_json(WATCH_FILE, [])
-        w = s["pending"]
-        ws.append(w)
+        new = s["pending"]
+        ws.extend(new)
         save_json(WATCH_FILE, ws)
         SESSIONS.pop("w", None)
-        edit(msg_id, f"✅ 등록했어요!\n{label(w)}\n{CFG['interval_sec']}초마다 확인할게요.")
+        edit(msg_id, f"✅ {len(new)}건 등록했어요!\n" + "\n".join(label(w) for w in new)
+             + f"\n{CFG['interval_sec']}초마다 확인할게요.")
+        w = new[0]
         tip = seat_tip(w["site_nm"], w["hall"])
         if tip:
             send(tip)
@@ -542,20 +590,20 @@ def parse_add(args):
     toks = args.split()
     if len(toks) < 3:
         return None, "형식: /add 극장 날짜 영화 [상영관] [인원] [시간대]\n버튼으로 하려면 ➕ 알림 추가를 누르세요."
-    date = parse_date(toks[1])
-    if not date:
-        return None, f"날짜를 못 알아들었어요: {toks[1]} (예: 12/24)"
-    hall, people, frm, to, movie = "", 1, "0000", "3000", []
+    dates = [parse_date(x) for x in toks[1].split(",") if x]
+    if not dates or None in dates:
+        return None, f"날짜를 못 알아들었어요: {toks[1]} (예: 12/24 또는 12/24,12/25)"
+    hall, people, ranges, movie = "", 1, [], []
     times = {n: (a, b) for n, a, b in TIME_BTNS}
     for t in toks[2:]:
         if t.upper() in HALL_WORDS or t in HALL_WORDS:
             hall = HALL_WORDS.get(t.upper()) or HALL_WORDS[t]
         elif re.fullmatch(r"\d{1,2}(명|인)?", t) and int(re.sub(r"\D", "", t)) <= 10:
             people = int(re.sub(r"\D", "", t))
-        elif t in times:
-            frm, to = times[t]
+        elif all(x in times for x in t.split(",")):
+            ranges += [list(times[x]) for x in t.split(",")]
         elif re.fullmatch(r"\d{4}-\d{4}", t):
-            frm, to = t.split("-")
+            ranges.append(t.split("-"))
         else:
             movie.append(t)
     if not movie:
@@ -565,20 +613,21 @@ def parse_add(args):
         return None, f"'{toks[0]}' 극장을 못 찾았어요."
     if len(sites) > 1:
         return None, "극장이 여러 개예요: " + ", ".join(nm for _, nm in sites[:6])
-    return new_watch(sites[0][0], sites[0][1], date, " ".join(movie), hall, people, frm, to), None
+    return [new_watch(sites[0][0], sites[0][1], d, " ".join(movie), hall, people, ranges or None)
+            for d in dates], None
 
 
 # ───────── 메시지 처리 ─────────
 def handle_text(text, ws):
     t = text.strip()
     if t.startswith("/add "):
-        w, err = parse_add(t[5:])
+        new, err = parse_add(t[5:])
         if err:
             return send("⚠️ " + err, MENU)
-        ws.append(w)
+        ws.extend(new)
         save_json(WATCH_FILE, ws)
-        send(f"✅ 등록했어요!\n{label(w)}", MENU)
-        tip = seat_tip(w["site_nm"], w["hall"])
+        send(f"✅ {len(new)}건 등록했어요!\n" + "\n".join(label(w) for w in new), MENU)
+        tip = seat_tip(new[0]["site_nm"], new[0]["hall"])
         if tip:
             send(tip)
         return run_checks(ws)
